@@ -1,80 +1,93 @@
 import argparse
-import os
 import sys
+from pathlib import Path
 
-if __package__ in (None, ""):
-    sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-    from src.document_loader import DocumentLoader
-    from src.langgraph_workflow import LangGraphCodeAssistant
-    from src.config import config
-else:
-    from .document_loader import DocumentLoader
-    from .langgraph_workflow import LangGraphCodeAssistant
-    from .config import config
+from .config import PROVIDERS, Config
+from .examples import EXAMPLES
+from .langgraph_workflow import LangGraphCodeAssistant
+from .models import Request
+from .storage import Store
 
 
 def main():
-    parser = argparse.ArgumentParser(description="LangGraph Code Assistant")
-    parser.add_argument("question", help="The coding question to answer")
-    parser.add_argument("--context-url", default="https://python.langchain.com/docs/concepts/lcel/",
-                       help="URL to load documentation from")
-    parser.add_argument("--model", default=config.default_model,
-                       help="HuggingFace Hub model repo id to use (e.g. Qwen/Qwen2.5-72B-Instruct)")
-    parser.add_argument("--max-iterations", type=int, default=config.max_iterations,
-                       help="Maximum number of iterations")
-    parser.add_argument("--reflect", action="store_true",
-                       help="Add an explicit LLM reflection step between failed attempts")
-    parser.add_argument("--verbose", "-v", action="store_true",
-                       help="Enable verbose output")
-
+    parser = argparse.ArgumentParser(description="Generate, test or repair a Python module.")
+    parser.add_argument("question", nargs="?")
+    parser.add_argument(
+        "--mode", choices=["generate", "review", "tests", "debug"], default="generate"
+    )
+    parser.add_argument("--example", choices=list(EXAMPLES))
+    parser.add_argument("--code", type=Path)
+    parser.add_argument("--tests", type=Path)
+    parser.add_argument("--context", type=Path, action="append", default=[])
+    parser.add_argument("--provider", choices=PROVIDERS)
+    parser.add_argument("--model")
+    parser.add_argument("--max-iterations", type=int)
+    parser.add_argument("--reflect", action="store_true")
+    parser.add_argument("--no-run", action="store_true")
+    parser.add_argument("--no-retrieval", action="store_true")
+    parser.add_argument("--verbose", "-v", action="store_true")
+    parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-
+    config = Config()
+    if args.provider:
+        config.provider = args.provider
+    if args.model:
+        if config.provider == "ollama":
+            config.ollama_model = args.model
+        elif config.provider == "gemini":
+            config = Config(provider="gemini", gemini_model=args.model)
+        else:
+            config.default_model = args.model
+    example = EXAMPLES.get(args.example)
+    if not example and not args.question:
+        if config.provider == "demo":
+            example = EXAMPLES["Factorial"]
+        else:
+            parser.error("Supply a question or an example.")
     try:
-        # Load documentation
-        if args.verbose:
-            print("Loading documentation...")
-
-        loader = DocumentLoader()
-        context = loader.load_lcel_docs(args.context_url)
-
-        if args.verbose:
-            print(f"Loaded {len(context)} characters of documentation")
-
-        # Create assistant
-        assistant = LangGraphCodeAssistant(context, model=args.model)
-        assistant.max_iterations = args.max_iterations
-        if args.reflect:
-            assistant.reflection_mode = "reflect"
-        
-        # Generate solution
-        if args.verbose:
-            print(f"Generating solution for: {args.question}")
-        
-        result = assistant.generate_solution(args.question)
-        
-        # Display results
-        print("\n" + "="*50)
-        print("SOLUTION GENERATED")
-        print("="*50)
-        
-        if result["generation"]:
-            solution = result["generation"]
-            print(f"\nDescription: {solution.prefix}")
-            print(f"\nImports:\n{solution.imports}")
-            print(f"\nCode:\n{solution.code}")
-        
-        print(f"\nIterations used: {result['iterations']}")
-        print(f"Final error status: {result['error']}")
-        
-        if args.verbose:
-            print(f"\nFull conversation:")
-            for i, (role, content) in enumerate(result["messages"]):
-                print(f"{i+1}. {role.upper()}: {content}")
-        
-    except Exception as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+        request = Request(
+            question=example.question if example else args.question,
+            mode=args.mode,
+            code=args.code.read_text(encoding="utf-8")
+            if args.code
+            else (example.original if example and args.mode != "generate" else ""),
+            tests=args.tests.read_text(encoding="utf-8") if args.tests else "",
+            files={p.name: p.read_text(encoding="utf-8") for p in args.context},
+            reflect=args.reflect,
+            retrieve=not args.no_retrieval,
+            execute=not args.no_run,
+            max_iterations=config.max_iterations
+            if args.max_iterations is None
+            else args.max_iterations,
+        )
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    store = Store(config.database_url)
+    try:
+        service = LangGraphCodeAssistant(config, store)
+        run = service.run(
+            request, lambda step: print(step, file=sys.stderr) if args.verbose else None
+        )
+    finally:
+        store.engine.dispose()
+    if args.json:
+        print(run.model_dump_json(indent=2))
+    else:
+        print(f"{run.model} / {run.status.upper()} / {run.elapsed_ms} ms")
+        print(run.message)
+        if run.attempts:
+            print(run.attempts[-1].explanation)
+            print(run.attempts[-1].code)
+        if run.tests:
+            print(run.tests)
+        for i, attempt in enumerate(run.attempts, 1):
+            print(f"Attempt {i}: {attempt.check.outcome}")
+            if args.verbose or i == len(run.attempts):
+                print(attempt.check.output)
+        for source in run.sources:
+            print(source.title, source.url)
+    return 0 if run.status in ("passed", "reviewed", "tests_generated") else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

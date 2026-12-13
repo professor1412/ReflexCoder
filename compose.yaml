@@ -1,0 +1,22 @@
+services:
+  database:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: reflex
+      POSTGRES_DB: reflex
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the optional local database}
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - reflexdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U reflex -d reflex"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  runner:
+    profiles: [build]
+    image: reflexcoder-runner:1
+    build: runner
+volumes:
+  reflexdata:

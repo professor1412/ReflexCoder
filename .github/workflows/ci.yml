@@ -1,0 +1,36 @@
+name: checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: localtest
+          POSTGRES_DB: reflextest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.15"
+      - run: uv sync --frozen --python 3.13
+      - run: uv run --frozen ruff check .
+      - run: uv run --frozen ruff format --check .
+      - run: uv run --frozen mypy src
+      - run: docker build -t reflexcoder-runner:1 runner
+      - run: uv run --frozen pytest --cov=src --cov-report=term-missing
+        env:
+          RUN_DOCKER_TESTS: "1"
+          TEST_DATABASE_URL: postgresql+psycopg://postgres:localtest@localhost:5432/reflextest
+      - run: uv run --frozen python -m benchmarks.run --variants retry --limit 1

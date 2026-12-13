@@ -1,96 +1,137 @@
-from src.langgraph_workflow import LangGraphCodeAssistant
-from src.models import CodeSolution
+import json
+
+import pytest
+
+from src.examples import EXAMPLES
+from src.models import Check, Request
+
+EXAMPLE = EXAMPLES["Factorial"]
 
 
-def _solution(tag):
-    return CodeSolution(prefix=f"solution {tag}", imports="import json", code="x = 1")
+def request(**kwargs):
+    return Request(question=EXAMPLE.question, **kwargs)
 
 
-def _assistant(**overrides):
-    assistant = LangGraphCodeAssistant("dummy context")
-    for key, value in overrides.items():
-        setattr(assistant, key, value)
-    return assistant
+def test_reflection_and_repair(assistant):
+    seen = []
+    execute = assistant.executor
+
+    def capture(code, tests, seconds):
+        seen.append(tests)
+        return execute(code, tests, seconds)
+
+    assistant.executor = capture
+    stages = []
+    result = assistant.run(request(reflect=True), stages.append)
+    assert seen == [EXAMPLE.tests] * 2
+    assert result.status == "passed"
+    assert stages == [
+        "retrieve",
+        "prepare_tests",
+        "generate",
+        "check",
+        "reflect",
+        "generate",
+        "check",
+    ]
+    assert result.attempts[0].reflection == EXAMPLE.diagnosis
+    assert assistant.store.get(result.id) == result
+    assert assistant.store.metrics()["repaired"] == 1
 
 
-def test_decide_to_finish_ends_on_no_error():
-    assistant = _assistant(max_iterations=3)
-    assert assistant._decide_to_finish({"error": "no", "iterations": 1}) == "end"
+def test_no_reflection_or_retrieval(assistant):
+    record = assistant.run(request(retrieve=False, tests=EXAMPLE.tests))
+    assert not record.sources
+    assert "reflect" not in record.stages
+    assert record.status == "passed"
 
 
-def test_decide_to_finish_ends_at_max_iterations_even_with_error():
-    assistant = _assistant(max_iterations=2)
-    assert assistant._decide_to_finish({"error": "yes", "iterations": 2}) == "end"
+def test_retry_limit(assistant):
+    record = assistant.run(request(max_iterations=1))
+    assert record.status == "failed"
+    assert len(record.attempts) == 1
+    assert "25" in record.message
 
 
-def test_decide_to_finish_retries_without_reflection_by_default():
-    assistant = _assistant(max_iterations=3, reflection_mode="do_not_reflect")
-    assert assistant._decide_to_finish({"error": "yes", "iterations": 1}) == "generate"
+def test_repeated_output_stops_early(assistant):
+    assistant.executor = lambda *_: Check(outcome="failed", output="wrong")
+    result = assistant.run(request(max_iterations=5))
+    assert result.status == "failed"
+    assert len(result.attempts) == 3
+    assert "Repeated" in result.message
 
 
-def test_decide_to_finish_reflects_when_enabled():
-    assistant = _assistant(max_iterations=3, reflection_mode="reflect")
-    assert assistant._decide_to_finish({"error": "yes", "iterations": 1}) == "reflect"
+def test_pass_on_original_debug(assistant):
+    assistant.executor = lambda *_: Check(outcome="passed", output="ok")
+    result = assistant.run(request(mode="debug", code=EXAMPLE.original))
+    assert result.status == "passed"
+    assert len(result.attempts) == 1
+    assert "generate" not in result.stages
 
 
-def test_generate_solution_succeeds_on_first_try(monkeypatch):
-    assistant = _assistant()
-    monkeypatch.setattr(assistant.code_generator, "generate_code", lambda ctx, msgs: _solution("ok"))
-    monkeypatch.setattr(assistant.code_generator, "check_imports", lambda imports: (True, ""))
-    monkeypatch.setattr(assistant.code_generator, "check_execution", lambda imports, code: (True, ""))
-
-    result = assistant.generate_solution("How do I build a chain?")
-
-    assert result["error"] == "no"
-    assert result["iterations"] == 1
-    assert result["generation"].prefix == "solution ok"
+@pytest.mark.parametrize(
+    ("mode", "status"),
+    [("tests", "tests_generated"), ("review", "reviewed"), ("debug", "unverified")],
+)
+def test_nonexecuting_modes(assistant, mode, status):
+    assistant.executor = lambda *_: pytest.fail("No code may run")
+    record = assistant.run(request(mode=mode, code=EXAMPLE.original, execute=False))
+    assert record.status == status
 
 
-def test_generate_solution_retries_then_succeeds(monkeypatch):
-    assistant = _assistant(max_iterations=3)
-    calls = {"n": 0}
-
-    def fake_generate(ctx, msgs):
-        calls["n"] += 1
-        return _solution(calls["n"])
-
-    def fake_check_imports(imports):
-        passed = calls["n"] > 1
-        return (passed, "" if passed else "bad import")
-
-    monkeypatch.setattr(assistant.code_generator, "generate_code", fake_generate)
-    monkeypatch.setattr(assistant.code_generator, "check_imports", fake_check_imports)
-    monkeypatch.setattr(assistant.code_generator, "check_execution", lambda imports, code: (True, ""))
-
-    result = assistant.generate_solution("How do I build a chain?")
-
-    assert result["error"] == "no"
-    assert result["iterations"] == 2
-    assert calls["n"] == 2
+def test_no_docker_does_not_look_like_a_pass(assistant):
+    assistant.executor = lambda *_: Check(outcome="unavailable", output="no Docker")
+    result = assistant.run(request())
+    assert result.status == "unverified"
+    assert result.message == "no Docker"
+    assert len(result.attempts) == 1
 
 
-def test_generate_solution_stops_at_max_iterations(monkeypatch):
-    assistant = _assistant(max_iterations=2)
-
-    monkeypatch.setattr(assistant.code_generator, "generate_code", lambda ctx, msgs: _solution("bad"))
-    monkeypatch.setattr(assistant.code_generator, "check_imports", lambda imports: (False, "always fails"))
-    monkeypatch.setattr(assistant.code_generator, "check_execution", lambda imports, code: (True, ""))
-
-    result = assistant.generate_solution("How do I build a chain?")
-
-    assert result["error"] == "yes"
-    assert result["iterations"] == 2
+def test_invalid_test_suite(assistant):
+    record = assistant.run(request(tests="assert True"))
+    assert record.status == "error"
+    assert not record.attempts
 
 
-def test_generate_solution_records_reflection_when_enabled(monkeypatch):
-    assistant = _assistant(max_iterations=2, reflection_mode="reflect")
+def test_demo_rejects_arbitrary_prompt(assistant):
+    result = assistant.run(Request(question="invent a new function"))
+    assert result.status == "error"
 
-    monkeypatch.setattr(assistant.code_generator, "generate_code", lambda ctx, msgs: _solution("bad"))
-    monkeypatch.setattr(assistant.code_generator, "check_imports", lambda imports: (False, "always fails"))
-    monkeypatch.setattr(assistant.code_generator, "check_execution", lambda imports, code: (True, ""))
-    monkeypatch.setattr(assistant.code_generator, "reflect", lambda ctx, msgs: "root cause: missing import")
 
-    result = assistant.generate_solution("How do I build a chain?")
+def test_huggingface_token_is_lazy(assistant):
+    assistant.config.provider = "huggingface"
+    result = assistant.run(request())
+    assert result.status == "error" and "TOKEN" in result.message
 
-    reflections = [content for _role, content in result["messages"] if "root cause" in content]
-    assert reflections, "expected a reflection message to be recorded in the conversation"
+
+def test_structured_output_recovery(assistant, monkeypatch):
+    assistant.config.provider = "ollama"
+    replies = iter(["no json", json.dumps({"prefix": "ok", "code": EXAMPLE.fixed, "imports": ""})])
+    monkeypatch.setattr(assistant.generator, "_chat", lambda *_: (next(replies), 12))
+    record = assistant.run(request(tests=EXAMPLE.tests))
+    assert record.calls == 2 and record.tokens == 24
+    assert record.status == "passed"
+
+
+def test_bad_model_response_is_bounded(assistant, monkeypatch):
+    assistant.config.provider = "ollama"
+    monkeypatch.setattr(assistant.generator, "_chat", lambda *_: ("bad output", 5))
+    result = assistant.run(request())
+    assert result.status == "error" and result.calls == 2
+
+
+def test_no_duplicate_generation_after_exception(assistant, monkeypatch):
+    assistant.config.provider = "ollama"
+
+    def broken(messages, schema):
+        raise RuntimeError("secret")
+
+    monkeypatch.setattr(assistant.generator, "_chat", broken)
+    record = assistant.run(request())
+    assert record.status == "error" and record.calls == 1
+    assert "secret" not in record.message
+
+
+def test_failed_syntax_routes_to_repair(assistant):
+    record = assistant.run(request(mode="debug", code="if!", tests=EXAMPLE.tests, max_iterations=1))
+    assert record.status == "failed" and "syntax" in record.message

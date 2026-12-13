@@ -1,37 +1,49 @@
 import pytest
+from pydantic import ValidationError
 
 from src.config import Config
+from src.models import Request
 
 
-def test_missing_token_raises(monkeypatch):
-    monkeypatch.setenv("HUGGINGFACEHUB_API_TOKEN", "")
-    with pytest.raises(ValueError):
-        Config()
-
-
-def test_defaults(monkeypatch):
-    monkeypatch.setenv("HUGGINGFACEHUB_API_TOKEN", "abc123")
-    for var in ("MAX_ITERATIONS", "REFLECTION_MODE", "EXEC_TIMEOUT_SECONDS", "MAX_NEW_TOKENS"):
-        monkeypatch.delenv(var, raising=False)
-
-    cfg = Config()
-
+def test_defaults(cfg):
+    assert cfg.provider == "demo"
     assert cfg.max_iterations == 3
-    assert cfg.reflection_mode == "do_not_reflect"
     assert cfg.exec_timeout_seconds == 10
-    assert cfg.max_new_tokens == 1024
+    assert not cfg.langchain_tracing_v2
 
 
-def test_reads_overrides(monkeypatch):
-    monkeypatch.setenv("HUGGINGFACEHUB_API_TOKEN", "abc123")
-    monkeypatch.setenv("MAX_ITERATIONS", "7")
-    monkeypatch.setenv("REFLECTION_MODE", "reflect")
-    monkeypatch.setenv("EXEC_TIMEOUT_SECONDS", "20")
-    monkeypatch.setenv("MAX_NEW_TOKENS", "2048")
+def test_overrides(cfg, monkeypatch):
+    monkeypatch.setenv("PROVIDER", "ollama")
+    monkeypatch.setenv("MAX_ITERATIONS", "4")
+    updated = Config(_env_file=None)
+    assert updated.model == updated.ollama_model
+    assert updated.max_iterations == 4
 
-    cfg = Config()
 
-    assert cfg.max_iterations == 7
-    assert cfg.reflection_mode == "reflect"
-    assert cfg.exec_timeout_seconds == 20
-    assert cfg.max_new_tokens == 2048
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_iterations": 0},
+        {"max_iterations": 6},
+        {"exec_timeout_seconds": 0},
+        {"provider": "missing"},
+    ],
+)
+def test_invalid_settings(cfg, kwargs):
+    with pytest.raises(ValidationError):
+        Config(_env_file=None, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_iterations": -1},
+        {"mode": "debug"},
+        {"mode": "review"},
+        {"files": {"file.txt": "data"}},
+        {"files": {"big.py": "a" * 80001}},
+    ],
+)
+def test_invalid_request(kwargs):
+    with pytest.raises(ValidationError):
+        Request(question="write code", **kwargs)

@@ -1,36 +1,38 @@
-import os
-from typing import Optional
-from dotenv import load_dotenv
+from typing import Literal, get_args
 
-load_dotenv()
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
-class Config:
-    def __init__(self):
-        self.huggingfacehub_api_token: str = os.getenv("HUGGINGFACEHUB_API_TOKEN", "")
-        self.langchain_api_key: Optional[str] = os.getenv("LANGCHAIN_API_KEY")
-        self.langchain_tracing_v2: bool = os.getenv("LANGCHAIN_TRACING_V2", "false").lower() == "true"
-        self.langchain_project: str = os.getenv("LANGCHAIN_PROJECT", "langgraph-code-assistant")
-        self.default_model: str = os.getenv("DEFAULT_MODEL", "Qwen/Qwen2.5-72B-Instruct")
-        self.max_iterations: int = int(os.getenv("MAX_ITERATIONS", "3"))
-        self.reflection_mode: str = os.getenv("REFLECTION_MODE", "do_not_reflect")
-        self.max_new_tokens: int = int(os.getenv("MAX_NEW_TOKENS", "1024"))
-        self.exec_timeout_seconds: int = int(os.getenv("EXEC_TIMEOUT_SECONDS", "10"))
+Provider = Literal["demo", "huggingface", "ollama", "gemini"]
+PROVIDERS = get_args(Provider)
 
-        self._setup_langchain_tracing()
 
-        if not self.huggingfacehub_api_token:
-            raise ValueError("HUGGINGFACEHUB_API_TOKEN is required. Set it in your .env file.")
+class Config(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    provider: Provider = "demo"
+    default_model: str = "Qwen/Qwen2.5-72B-Instruct"
+    huggingfacehub_api_token: SecretStr | None = None
+    gemini_api_key: SecretStr | None = None
+    gemini_model: str = Field(default="gemini-3.1-flash-lite", pattern=r"^[A-Za-z0-9._-]+$")
+    ollama_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen2.5-coder:1.5b"
+    max_iterations: int = Field(default=3, ge=1, le=5)
+    max_new_tokens: int = Field(default=768, ge=256, le=8192)
+    exec_timeout_seconds: int = Field(default=10, ge=1, le=60)
+    database_url: str = "sqlite:///reflexcoder.sqlite3"
+    semantic_search: bool = False
+    execution_enabled: bool = True
+    api_key: SecretStr | None = None
+    api_url: str = "http://127.0.0.1:8000"
+    langchain_tracing_v2: bool = False
+    langchain_api_key: SecretStr | None = None
+    langchain_project: str = "reflexcoder"
 
-    def _setup_langchain_tracing(self):
-        if self.langchain_tracing_v2 and self.langchain_api_key:
-            os.environ["LANGCHAIN_TRACING_V2"] = "true"
-            os.environ["LANGCHAIN_API_KEY"] = self.langchain_api_key
-            os.environ["LANGCHAIN_PROJECT"] = self.langchain_project
-            print(f"LangChain tracing enabled for project: {self.langchain_project}")
-        else:
-            print("LangChain tracing disabled")
-
-    def validate(self) -> bool:
-        return bool(self.huggingfacehub_api_token)
-
-config = Config()
+    @property
+    def model(self):
+        return {
+            "demo": "Built-in examples",
+            "huggingface": self.default_model,
+            "ollama": self.ollama_model,
+            "gemini": self.gemini_model,
+        }[self.provider]

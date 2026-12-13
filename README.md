@@ -1,136 +1,145 @@
-# LangGraph Code Assistant
+# ReflexCoder
 
-A self-correcting coding assistant for LangChain Expression Language (LCEL).
-It scrapes LCEL documentation, asks a HuggingFace-hosted model (Qwen 2.5 by
-default) to write a structured code solution, actually **executes** the
-result in an isolated process, and loops back with the error message when it
-fails -- up to a configurable number of attempts. Available as a CLI and as
-a Streamlit app.
+**Test-driven Python code generation and repair with LangGraph, FastAPI and Docker.**
 
-## How it works
+[Watch the 48-second demo](docs/demo/reflexcoder.mp4) · [Run locally](#quick-start) · [Architecture](#architecture) · [Evaluation](#evaluation) · [API and configuration](docs/guide.md)
 
-```
-START -> generate -> check_code -> end            (imports + code both ran cleanly)
-                        |    ^
-                        v    |
-                     reflect (optional) -> generate  (retry with error feedback)
-```
+## Problem statement
 
-- **generate** -- calls the LLM with the LCEL docs as context and the
-  conversation so far, and parses the response into a `CodeSolution`
-  (`prefix`, `imports`, `code`) via `PydanticOutputParser`.
-- **check_code** -- runs `imports` and `imports + code` with `exec()` in a
-  separate process (see [Safety notes](#safety-notes)). Any failure is fed
-  back into the conversation as a `user` message.
-- **reflect** *(optional, off by default)* -- makes one extra LLM call
-  asking it to diagnose the failure before retrying, instead of just
-  retrying with the raw traceback.
-- The loop ends when the code runs cleanly or `max_iterations` is reached.
+An AI assistant can write a function that works on the example in the prompt and still fails on the first edge case. If the assistant rewrites its own tests each time it tries a fix, even a green test report can be hard to trust.
 
-See [src/langgraph_workflow.py](src/langgraph_workflow.py) for the graph
-definition and [src/code_generator.py](src/code_generator.py) for the model
-call and sandboxing.
+ReflexCoder **keeps the tests fixed across attempts**. It runs each candidate in a disposable Docker container, gives the model the failure report, and shows exactly what changed. A separate benchmark checks the final answer against assertions the model never saw.
 
-## Setup
+| Local verification | Code coverage | Evaluation dataset | Model providers |
+| :--- | :--- | :--- | :--- |
+| [65 tests passed](#verification) | 87% of `src/` statements | [20 Python tasks](benchmarks/cases.py) | Gemini · Ollama · Hugging Face |
 
-Requires Python 3.10+.
+## Demo
 
-```bash
-python -m venv venv
-source venv/bin/activate          # Windows: venv\Scripts\activate
-pip install -r requirements.txt
+**What happens when `average([])` should return `None`?** The first implementation divides by zero. The second adds a guard and passes the same two pytest tests, including the checks for fractional results and zero.
 
-cp .env.example .env
-# then edit .env and set HUGGINGFACEHUB_API_TOKEN (get one at
-# https://huggingface.co/settings/tokens)
+[![Animated preview of the Average task, its fixed tests, the failure and the one-line repair. Open the full video.](docs/demo/preview.gif)](docs/demo/reflexcoder.mp4)
+
+[**Full recording · MP4 · 48 seconds**](docs/demo/reflexcoder.mp4) · [Failing traceback](docs/demo/failure.png) · [Code diff](docs/demo/changes.png) · [Test suite](docs/demo/tests.png)
+
+The recording uses **Demo** mode. The drafts and diagnoses are scripted so anyone can reproduce the walkthrough without credentials. Docker runs the tests on both attempts. For a run with a real model, see [the evaluation example](#evaluation).
+
+## Quick start
+
+Use Python 3.13, [uv](https://docs.astral.sh/uv/) and Docker with Linux containers. No model key is required for the demo.
+
+```sh
+git clone https://github.com/professor1412/ReflexCoder.git
+cd ReflexCoder
+uv sync --frozen
+docker build -t reflexcoder-runner:1 runner
+uv run --frozen python -m src
 ```
 
-## Usage
+Open [the workbench](http://127.0.0.1:8501) and choose **Demo → Debug → Average**. Leave Docker execution and diagnosis enabled, then click **Debug**. Open **Attempts** to see the traceback and **Changes** to inspect the fix. The [interactive API docs](http://127.0.0.1:8000/docs) run alongside the UI.
 
-### CLI
+To reproduce the repair from a terminal, run the following from the project root.
 
-```bash
-python -m src.main "How do I build a RAG chain in LCEL?"
-
-# useful flags
-python -m src.main "..." \
-  --model Qwen/Qwen2.5-7B-Instruct \
-  --max-iterations 5 \
-  --reflect \
-  --verbose
+```sh
+uv run --frozen python -m src.main --provider demo --example Average --mode debug --reflect --verbose
 ```
 
-Run `python -m src.main --help` for the full list.
+For custom tasks, [configure a provider](docs/guide.md#models) in the ignored `.env` file using [the template](.env.example). Choose Ollama for local inference, or explicitly select Google Gemini or Hugging Face for hosted inference. Hosted providers receive the task data and may charge for usage.
 
-### Streamlit app
+## Architecture
 
-```bash
-streamlit run src/app.py
+The Streamlit client submits jobs to FastAPI and polls for completed stages. The CLI calls the same LangGraph workflow directly. Model calls happen outside the execution container.
+
+```mermaid
+flowchart TD
+    UI[Streamlit workbench] -->|Submit and poll| API[FastAPI job queue]
+    API --> G[LangGraph workflow]
+    CLI[Python CLI] --> G
+    G -->|Optional lookup| R[BM25 or hybrid retrieval]
+    R -->|Ranked excerpts| G
+    G <-->|Structured output| M[Gemini / Ollama / Hugging Face]
+    G -->|Candidate and fixed tests| V[AST checks and Ruff diagnostics]
+    V -->|Valid syntax and execution enabled| D[Disposable Docker container]
+    D -->|pytest result and traceback| G
+    G -->|Completed report| S[(SQLite or PostgreSQL)]
+    R -.->|Optional vector search| P[(pgvector)]
+    classDef core fill:#0b6656,stroke:#0b6656,color:#ffffff
+    classDef runtime fill:#e6f4f0,stroke:#19735e,color:#17352d
+    class G core
+    class V,D runtime
 ```
 
-Load the docs and create the assistant from the sidebar, then ask a
-question in the main panel. The sidebar also exposes max iterations and the
-reflection toggle.
+### How the repair loop works
 
-## Configuration
+1. **Prepare the task.** Retrieve relevant reference notes and optional Python snippets. Use the caller's pytest suite or generate one from the requirement.
+2. **Establish a baseline.** Debug mode tests the original code first. Generate mode starts with a model draft. Review and Write tests return without executing a candidate.
+3. **Run the checks.** Parse the source, collect Ruff diagnostics and run pytest in a new container. If Docker is unavailable or execution is disabled, the report says `unverified`.
+4. **Repair with evidence.** Send the failing code, diagnostic output and optional diagnosis back to the model. Keep the suite unchanged. Stop on success, a repeated candidate or the configured attempt limit.
+5. **Inspect the result.** Save the code, attempts, test output, retrieved sources, latency and available token counts. Export the report or continue debugging from a saved solution.
 
-All settings are environment variables (see [.env.example](.env.example)),
-loaded by [src/config.py](src/config.py):
+| Engineering decision | Why it matters | Implementation |
+| --- | --- | --- |
+| Separate orchestration from inference | The same workflow supports three providers and deterministic test fixtures. | [Graph](src/langgraph_workflow.py) · [Provider adapters](src/code_generator.py) |
+| Run pytest outside the application | Each run gets a fresh, non-root environment with CPU, memory, process and time limits. | [Execution policy](src/execution.py) · [Runner](runner/runner.py) |
+| Start with keyword search | BM25 works offline. Optional BGE embeddings and pgvector add semantic matches through reciprocal rank fusion. | [Retrieval](src/document_loader.py) · [Storage](src/storage.py) |
+| Bound concurrent work | Two workers handle up to four outstanding jobs. The API rejects excess submissions and persists completed reports. | [FastAPI](src/api.py) · [Request and report schemas](src/models.py) |
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `HUGGINGFACEHUB_API_TOKEN` | *(required)* | HuggingFace Hub access token |
-| `DEFAULT_MODEL` | `Qwen/Qwen2.5-72B-Instruct` | HF repo id used for generation |
-| `MAX_ITERATIONS` | `3` | Max generate/check cycles per question |
-| `REFLECTION_MODE` | `do_not_reflect` | `reflect` or `do_not_reflect` |
-| `MAX_NEW_TOKENS` | `1024` | Token budget per model call |
-| `EXEC_TIMEOUT_SECONDS` | `10` | Kill generated code that runs this long |
-| `LANGCHAIN_API_KEY` / `LANGCHAIN_TRACING_V2` / `LANGCHAIN_PROJECT` | unset / `false` / `langgraph-code-assistant` | Optional [LangSmith](https://smith.langchain.com) tracing |
+## Screenshots
 
-## Testing
+Select a screenshot to open it at full resolution.
 
-```bash
-pip install -r requirements-dev.txt
-pytest
+| Debug a function | Inspect both attempts |
+| :---: | :---: |
+| [![Average task with the original Python function and retry settings](docs/demo/workspace.png)](docs/demo/workspace.png) | [![Docker pytest traceback followed by a passing second attempt](docs/demo/failure.png)](docs/demo/failure.png) |
+| **Review the one-line fix** | **Compare benchmark strategies** |
+| [![Unified diff showing the empty-list guard](docs/demo/changes.png)](docs/demo/changes.png) | [![Benchmark dashboard with separate visible and held-out results for the scripted examples](docs/demo/evaluation.png)](docs/demo/evaluation.png) |
+
+[Average solution](docs/demo/solution.png) · [Factorial example](docs/demo-report.png)
+
+## Evaluation
+
+**How often does a repair pass a check the model never saw?** The [benchmark harness](benchmarks/run.py) runs each strategy on the same tasks, then tests the final candidate against a separate, manually written assertion. The repair loop never receives that assertion or its result.
+
+| Strategy | Retrieved context | Attempt limit | Explicit diagnosis |
+| --- | :---: | :---: | :---: |
+| Single draft | No | 1 | No |
+| Retrieval | Yes | 1 | No |
+| Retry | Yes | 3 | No |
+| Reflection | Yes | 3 | Yes |
+
+In [one recorded Ollama run](docs/evaluation/ollama-smoke.json), Qwen2.5-Coder 1.5B failed its visible suite after two attempts, yet passed the held-out check for `factorial(7)` and `factorial(0)`. That check leaves negative inputs untested. The disagreement shows why the report keeps both outcomes and why a single result cannot establish model accuracy.
+
+Run the three scripted examples to populate **Benchmark results** in the sidebar. Switch to a configured provider to evaluate real generations.
+
+```sh
+uv run --frozen python -m benchmarks.run --provider demo
+uv run --frozen python -m benchmarks.run --provider ollama --variants single retry --limit 3
 ```
 
-Tests are hermetic: `tests/conftest.py` supplies a dummy HF token and never
-loads the real `.env`, and `CodeGenerator`/`DocumentLoader` network calls are
-either avoided (constructing an `InferenceClient` doesn't itself call the
-network) or mocked. No test suite currently drives the Streamlit UI; verify
-that manually with `streamlit run src/app.py`.
+The [20-task dataset](benchmarks/cases.py) covers arithmetic, strings, collections, search and boundary cases. The report includes per-task outcomes, attempts, model calls, token usage when available and workflow latency. [Benchmark options and report format](docs/guide.md#benchmark)
 
-## Safety notes
+## Verification
 
-- **`check_imports`/`check_execution` run LLM-generated code.** They do so
-  in a separate `multiprocessing` process with a timeout
-  (`EXEC_TIMEOUT_SECONDS`) so a hang or crash can't take down the assistant,
-  but the process is not sandboxed against filesystem/network access. Don't
-  point this at an untrusted model or expose it as a multi-tenant service
-  without adding real sandboxing (e.g. a container or gVisor).
-- Documentation loading (`DocumentLoader`) follows links up to `max_depth`
-  (default 2) from the given URL. Keep it pointed at trusted documentation
-  sites.
+A local Python 3.13 run with Docker and PostgreSQL enabled passed **65 tests** with **87% statement coverage** across `src/`. Ruff formatting, linting and mypy also passed. These results measure the application. The benchmark measures generated code.
 
-## Known limitations
-
-- `langchain-community`'s `RecursiveUrlLoader` (used for doc loading) is in
-  the process of being deprecated upstream in favor of standalone
-  integration packages; it still works today but may need migrating later.
-- Quality depends heavily on the chosen model and on how well the scraped
-  docs cover the question -- the 7B model is faster but noticeably weaker
-  than the 72B default on multi-step LCEL questions.
-
-## Project layout
-
+```sh
+uv run --frozen ruff check .
+uv run --frozen ruff format --check .
+uv run --frozen mypy src
+uv run --frozen pytest -q --cov=src
 ```
-src/
-  main.py               CLI entry point
-  app.py                 Streamlit UI
-  config.py               Env-driven settings (singleton `config`)
-  document_loader.py      Scrapes/concatenates LCEL docs
-  code_generator.py       LLM call, structured parsing, sandboxed exec checks
-  langgraph_workflow.py   The generate/check/reflect state graph
-  models.py                Pydantic/TypedDict schemas
-tests/                     pytest suite (mirrors src/ modules)
-```
+
+The default test command skips Docker and PostgreSQL integrations unless configured. [Reproduce the full run](docs/guide.md#full-integration-run) or inspect [GitHub Actions](.github/workflows/ci.yml). Tests cover [retry behavior](tests/test_langgraph_workflow.py), [container timeouts](tests/test_code_generator_exec.py), [API jobs](tests/test_api.py), [the Streamlit UI](tests/test_app.py) and [separation of held-out checks](tests/test_benchmarks.py).
+
+## Scope and limitations
+
+- ReflexCoder targets **one Python module per task**. Attached files supply read-only context. The runner has a fixed [dependency set](runner/Dockerfile).
+- The app is designed for a **single local user**. The job queue is in memory. Restarting the API loses pending work but keeps saved reports.
+- The container has no network or host mounts. Docker shares a kernel, and candidate code runs alongside pytest. This setup is unsuitable for a public service accepting hostile code.
+- Saved reports can contain source code, attachments and prompts. Review them before sharing. Keep keys in local configuration and leave tracing off for sensitive work.
+
+[Setup and troubleshooting](docs/guide.md) · [REST API](docs/guide.md#api) · [CLI](docs/guide.md#cli) · [PostgreSQL and pgvector](docs/guide.md#retrieval-and-storage) · [Safety and privacy](docs/guide.md#safety)
+
+## Background
+
+ReflexCoder builds on the execution-feedback pattern in [LangChain's code generation example](https://www.langchain.com/blog/code-execution-with-langgraph). This project adds fixed pytest suites, isolated execution, independent evaluation, retrieval over local sources and a persistent run history.

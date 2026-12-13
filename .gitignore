@@ -1,13 +1,50 @@
-# Environments
+# Python environments
 venv/
 .venv/
+.venv-*/
 env/
 ENV/
+__pypackages__/
 
-# Secrets
+# Local credentials. Keep the sanitized setup template in version control.
 .env
+.env.*
+!.env.example
+.envrc
+.streamlit/secrets.toml
+*.pem
+*.key
+*.p12
+*.pfx
+service-account*.json
+*-credentials.json
 
-# Byte-compiled / cache
+# Runs contain prompts, source, attachments and test output.
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+/reports/
+/logs/
+*.log
+*.log.*
+*.pid
+/report.json
+/benchmark.json
+
+# Local model, database and retrieval caches
+/.cache/
+/.fastembed_cache/
+/.ollama/
+/pgdata/
+/postgres-data/
+*.gguf
+*.safetensors
+*.onnx
+
+# Python, lint, test and coverage artifacts
 __pycache__/
 *.py[cod]
 *$py.class
@@ -15,16 +52,57 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .coverage
+.coverage.*
+coverage.xml
+coverage.json
 htmlcov/
+.tox/
+.nox/
+.hypothesis/
+.ipynb_checkpoints/
+pytestdebug.log
 
-# Packaging
+# Packaging. Keep uv.lock, CI, runner and Streamlit config tracked.
 build/
 dist/
 *.egg-info/
+.eggs/
+*.whl
+pip-wheel-metadata/
 
-# IDE
+# Browser and recording scratch space. Finished docs/demo media is tracked.
+/playwright-report/
+/test-results/
+/recordings/
+/screenshots/
+
+# Local workspace settings and session history
+/.gitignore
+.codex/
+.claude/
+.cursor/
+.gemini/
+.windsurf/
+.continue/
+.roo/
+.clinerules/
+.cursorrules
+.windsurfrules
+.aider*
+.copilot/
+/.github/copilot-instructions.md
+AGENTS.md
+AGENTS.override.md
+CLAUDE.md
+CLAUDE.local.md
+GEMINI.md
+
+# Editors and operating systems
 .vscode/
 .idea/
-
-# OS
+*.swp
+*.swo
+*~
 .DS_Store
+Thumbs.db
+Desktop.ini

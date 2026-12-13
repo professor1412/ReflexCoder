@@ -1,0 +1,25 @@
+{
+  "model": "qwen2.5-coder:1.5b",
+  "provider": "ollama",
+  "started_at": "2026-12-12T20:01:04.564826+00:00",
+  "semantic_search": false,
+  "scripted": false,
+  "strategies": {
+    "retry": {
+      "solved": 1,
+      "total": 1,
+      "mean_ms": 92679,
+      "cases": [
+        {
+          "task": "factorial",
+          "held_out": "passed",
+          "internal": "failed",
+          "attempts": 2,
+          "ms": 92679,
+          "tokens": 1908,
+          "calls": 3
+        }
+      ]
+    }
+  }
+}
